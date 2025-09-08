@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>GPS + Battery 地圖</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    body{margin:0;display:flex;min-height:100vh;font-family:system-ui,-apple-system,Segoe UI,Roboto,'Noto Sans TC',sans-serif;}
+    #sidebar{width:360px;max-width:100%;padding:12px;border-right:1px solid #ddd;box-sizing:border-box}
+    #map{flex:1}
+    .row{margin-bottom:10px}
+    label{display:block;font-weight:600;margin-bottom:4px}
+    input,select,button{width:100%;padding:8px;box-sizing:border-box}
+    .pill{display:inline-block;padding:4px 8px;border-radius:999px;background:#eee;margin-right:6px}
+    .stat{font-variant-numeric: tabular-nums}
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <h2 style="margin:0 0 8px">GPS 地圖（可切換來源）</h2>
+    <div class="row">
+      <label>資料來源類型</label>
+      <select id="sourceType">
+        <option value="gas">GAS JSON（推薦）</option>
+        <option value="sheet">Google 試算表（ID + 工作表）</option>
+        <option value="csv">直接 CSV 連結</option>
+      </select>
+    </div>
+
+    <div class="row" id="gasBlock">
+      <label>GAS 讀取網址（GET）：</label>
+      <input id="gasUrl" placeholder="例如：https://script.google.com/macros/s/XXX/exec?mode=path&n=200"/>
+      <small>若遇 CORS，可在網址後面加 <code>&callback=handleData</code>（JSONP）。</small>
+    </div>
+
+    <div class="row" id="sheetBlock" style="display:none">
+      <label>Google 試算表 ID：</label>
+      <input id="sheetId" placeholder="1AbC..."/>
+      <label style="margin-top:8px">工作表名稱（例如 log）：</label>
+      <input id="sheetName" placeholder="log"/>
+      <small>需「發佈到網路」或設定可公開檢視。</small>
+    </div>
+
+    <div class="row" id="csvBlock" style="display:none">
+      <label>CSV 連結：</label>
+      <input id="csvUrl" placeholder="https://.../data.csv"/>
+    </div>
+
+    <div class="row">
+      <label>抓取最後 N 筆</label>
+      <input id="limitN" type="number" value="200" min="1" max="2000"/>
+    </div>
+
+    <div class="row">
+      <label>更新間隔（秒）</label>
+      <input id="intervalSec" type="number" value="5" min="2" max="120"/>
+    </div>
+
+    <div class="row" style="display:flex; gap:8px">
+      <button id="startBtn">開始</button>
+      <button id="stopBtn">停止</button>
+      <button id="reloadBtn">立即重載</button>
+    </div>
+
+    <div class="row">
+      <div class="pill stat" id="statCount">點位：0</div>
+      <div class="pill stat" id="statTime">最後時間：—</div>
+    </div>
+
+    <div class="row">
+      <label>最新電池資訊</label>
+      <div class="stat" id="batInfo">—</div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const state = { timer:null, map:null, layer:null, line:null, icon:null };
+
+    // 初始化地圖
+    state.map = L.map('map').setView([23.7, 120.96], 7);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      maxZoom:19, attribution:'&copy; OpenStreetMap'
+    }).addTo(state.map);
+    state.layer = L.layerGroup().addTo(state.map);
+    state.line  = L.polyline([], {weight:4}).addTo(state.map);
+    state.icon  = L.icon({iconUrl:'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
+                          iconSize:[25,41], iconAnchor:[12,41], popupAnchor:[1,-34]});
+
+    // 設定保存/載入
+    const cfgKey = 'gpsMapConfigV1';
+    function loadCfg(){
+      try{ return JSON.parse(localStorage.getItem(cfgKey))||{} }catch{ return {} }
+    }
+    function saveCfg(){
+      const cfg = {
+        sourceType: $('sourceType').value,
+        gasUrl: $('gasUrl').value.trim(),
+        sheetId: $('sheetId').value.trim(),
+        sheetName: $('sheetName').value.trim(),
+        csvUrl: $('csvUrl').value.trim(),
+        limitN: Number($('limitN').value||200),
+        intervalSec: Number($('intervalSec').value||5),
+      };
+      localStorage.setItem(cfgKey, JSON.stringify(cfg));
+      return cfg;
+    }
+    function applyCfg(cfg){
+      $('sourceType').value = cfg.sourceType||'gas';
+      $('gasUrl').value = cfg.gasUrl||'';
+      $('sheetId').value = cfg.sheetId||'';
+      $('sheetName').value = cfg.sheetName||'log';
+      $('csvUrl').value = cfg.csvUrl||'';
+      $('limitN').value = cfg.limitN||200;
+      $('intervalSec').value = cfg.intervalSec||5;
+      toggleBlocks();
+    }
+    function toggleBlocks(){
+      const t = $('sourceType').value;
+      $('gasBlock').style.display   = (t==='gas')?'block':'none';
+      $('sheetBlock').style.display = (t==='sheet')?'block':'none';
+      $('csvBlock').style.display   = (t==='csv')?'block':'none';
+    }
+    $('sourceType').addEventListener('change', toggleBlocks);
+
+    // 來源：組 URL
+    function buildUrl(){
+      const t = $('sourceType').value;
+      const n = Number($('limitN').value||200);
+      if (t==='gas'){
+        let u = $('gasUrl').value.trim();
+        if (!u) throw new Error('請輸入 GAS 讀取網址');
+        const hasQ = u.includes('?'); 
+        if (!/([?&])n=/.test(u)) u += (hasQ?'&':'?') + 'n='+encodeURIComponent(n);
+        return { url:u, mode:'json-or-jsonp' };
+      } else if (t==='sheet'){
+        const id = $('sheetId').value.trim();
+        const name = $('sheetName').value.trim()||'log';
+        if (!id) throw new Error('請輸入試算表 ID');
+        // gviz CSV：整張表匯出（前端再截最後 N 筆）
+        const url = `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(name)}`;
+        return { url, mode:'csv' };
+      } else {
+        const url = $('csvUrl').value.trim();
+        if (!url) throw new Error('請輸入 CSV 連結');
+        return { url, mode:'csv' };
+      }
+    }
+
+    // 解析 CSV（第一列為欄名）
+    function parseCSV(text){
+      const lines = text.trim().split(/\r?\n/);
+      if (lines.length<=1) return [];
+      const headers = lines[0].split(',').map(s=>s.trim().toLowerCase());
+      const idx = {
+        ts: headers.indexOf('ts'),
+        lat: headers.indexOf('lat'),
+        lng: headers.indexOf('lng'),
+        voltage: headers.indexOf('voltage'),
+        current: headers.indexOf('current'),
+        soc: headers.indexOf('soc'),
+        soh: headers.indexOf('soh'),
+        sats: headers.indexOf('sats'),
+        hdop: headers.indexOf('hdop'),
+        device: headers.indexOf('device'),
+      };
+      const rows = [];
+      for (let i=1;i<lines.length;i++){
+        const cols = lines[i].split(',');
+        const rec = {
+          ts: cols[idx.ts]||'',
+          lat: Number(cols[idx.lat]||0),
+          lng: Number(cols[idx.lng]||0),
+          voltage: Number(cols[idx.voltage]||0),
+          current: Number(cols[idx.current]||0),
+          soc: Number(cols[idx.soc]||0),
+          soh: Number(cols[idx.soh]||0),
+          sats: Number(cols[idx.sats]||0),
+          hdop: Number(cols[idx.hdop]||0),
+          device: cols[idx.device]||'',
+        };
+        if (!isFinite(rec.lat) || !isFinite(rec.lng)) continue;
+        rows.push(rec);
+      }
+      const n = Number($('limitN').value||200);
+      return rows.slice(-n);
+    }
+
+    // 讀取（支援 JSON / JSONP / CSV）
+    async function fetchData(){
+      const { url, mode } = buildUrl();
+      if (mode === 'csv'){
+        const res = await fetch(url, {cache:'no-store'});
+        if (!res.ok) throw new Error('CSV 讀取失敗：' + res.status);
+        const text = await res.text();
+        return parseCSV(text);
+      } else {
+        // 嘗試 JSON，若網址含 callback=handleData 則走 JSONP
+        if (/([?&])callback=handleData/.test(url)){
+          return new Promise((resolve,reject)=>{
+            const cbName = 'handleData';
+            const old = window[cbName];
+            window[cbName] = (obj)=> {
+              window[cbName] = old;
+              try {
+                if (obj && obj.ok && Array.isArray(obj.data)) resolve(obj.data);
+                else reject(new Error('JSONP 格式不符'));
+              } catch(e){ reject(e); }
+            };
+            const s = document.createElement('script');
+            s.src = url + (url.includes('?')?'&':'?') + '_ts=' + Date.now();
+            s.onerror = ()=> reject(new Error('JSONP 載入失敗'));
+            document.body.appendChild(s);
+          });
+        } else {
+          const res = await fetch(url, {cache:'no-store'});
+          if (!res.ok) throw new Error('JSON 讀取失敗：' + res.status);
+          const obj = await res.json();
+          if (!obj || !obj.ok || !Array.isArray(obj.data)) throw new Error('JSON 格式錯誤');
+          return obj.data;
+        }
+      }
+    }
+
+    function render(data){
+      state.layer.clearLayers();
+      state.line.setLatLngs([]);
+
+      if (!data.length){
+        $('statCount').textContent = '點位：0';
+        $('statTime').textContent  = '最後時間：—';
+        $('batInfo').textContent   = '—';
+        return;
+      }
+
+      const latlngs = [];
+      data.forEach(d=>{
+        if (!isFinite(d.lat) || !isFinite(d.lng)) return;
+        const m = L.marker([d.lat, d.lng], {icon: state.icon})
+          .bindPopup(`
+            <div><b>${d.device||''}</b></div>
+            <div>時間：${d.ts||''}</div>
+            <div>電壓：${d.voltage?.toFixed?.(2)||'-'} V</div>
+            <div>電流：${d.current?.toFixed?.(2)||'-'} A</div>
+            <div>SoC：${d.soc||0}%　SoH：${d.soh||0}%</div>
+            <div>Sats：${d.sats||0}　HDOP：${d.hdop||'-'}</div>
+          `);
+        m.addTo(state.layer);
+        latlngs.push([d.lat, d.lng]);
+      });
+      if (latlngs.length){
+        state.line.setLatLngs(latlngs);
+        state.map.fitBounds(L.latLngBounds(latlngs), {padding:[30,30]});
+      }
+
+      const last = data[data.length-1];
+      $('statCount').textContent = '點位：' + data.length;
+      $('statTime').textContent  = '最後時間：' + (last.ts||'');
+      $('batInfo').textContent   =
+        `V=${Number(last.voltage||0).toFixed(2)}V, I=${Number(last.current||0).toFixed(2)}A, `
+        + `SoC=${last.soc||0}%, SoH=${last.soh||0}%`;
+    }
+
+    async function tick(){
+      try{
+        const data = await fetchData();
+        render(data);
+      }catch(err){
+        console.error(err);
+      }
+    }
+
+    function start(){
+      const cfg = saveCfg();
+      if (state.timer) clearInterval(state.timer);
+      tick();
+      state.timer = setInterval(tick, Math.max(2000, (cfg.intervalSec||5)*1000));
+    }
+    function stop(){
+      if (state.timer) clearInterval(state.timer);
+      state.timer = null;
+    }
+
+    $('startBtn').addEventListener('click', start);
+    $('stopBtn').addEventListener('click', stop);
+    $('reloadBtn').addEventListener('click', tick);
+
+    // 啟動
+    applyCfg(loadCfg());
+  </script>
+</body>
+</html>
